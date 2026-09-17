@@ -1,4 +1,3 @@
-import "server-only";
 import type { TenantId } from "@/lib/tenants";
 
 const SQUARE_BASE_URLS = {

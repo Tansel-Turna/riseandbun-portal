@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
-import { clearToken } from "@/lib/square/token-store";
-import { clearLocationCache } from "@/lib/square/orders";
+import { getBoard } from "@/lib/realtime/board";
 import { tenantFromRequest } from "@/lib/tenants";
 
+export const dynamic = "force-dynamic";
+
 export async function POST(request: Request) {
-  const tenant = tenantFromRequest(request);
-  await clearToken(tenant);
-  clearLocationCache(tenant);
+  await getBoard(tenantFromRequest(request)).clearToken();
   return NextResponse.json({ ok: true });
 }

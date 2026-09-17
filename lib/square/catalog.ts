@@ -1,5 +1,5 @@
-import "server-only";
 import { squareFetch } from "./client";
+import type { SquareTokenStore } from "./token-store";
 import type { TenantId } from "@/lib/tenants";
 
 export type CatalogObject = {
@@ -54,6 +54,7 @@ type ListCatalogResponse = {
 
 export async function listCatalog(
   tenant: TenantId,
+  tokens: SquareTokenStore,
   types: string[] = ["ITEM", "CATEGORY", "MODIFIER_LIST"],
 ): Promise<CatalogObject[]> {
   const all: CatalogObject[] = [];
@@ -65,6 +66,7 @@ export async function listCatalog(
 
     const data = await squareFetch<ListCatalogResponse>(
       tenant,
+      tokens,
       `/v2/catalog/list?${params.toString()}`,
       { method: "GET" },
     );

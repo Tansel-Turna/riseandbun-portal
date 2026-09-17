@@ -6,7 +6,6 @@ import { tenantBase } from "@/lib/tenant-client";
 export type ConnectionStatus = {
   connected: boolean;
   fresh?: boolean;
-  mock?: boolean;
   reason?: string;
   message?: string;
   merchant?: {

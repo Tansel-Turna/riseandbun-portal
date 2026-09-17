@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { listCatalog } from "@/lib/square/catalog";
+import { getBoard } from "@/lib/realtime/board";
 import { SquareApiError, SquareNotConnectedError } from "@/lib/square/client";
 import { tenantFromRequest } from "@/lib/tenants";
 
@@ -16,7 +16,11 @@ export async function GET(request: Request) {
   const tenant = tenantFromRequest(request);
 
   try {
-    const objects = await listCatalog(tenant, ["ITEM", "CATEGORY", "MODIFIER_LIST"]);
+    const objects = await getBoard(tenant).listCatalogRaw(tenant, [
+      "ITEM",
+      "CATEGORY",
+      "MODIFIER_LIST",
+    ]);
 
     const categories = objects.filter((o) => o.type === "CATEGORY");
     const items = objects.filter((o) => o.type === "ITEM");

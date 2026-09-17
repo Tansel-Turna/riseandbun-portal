@@ -1,0 +1,41 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "riseandbun-portal",
+  "main": "worker.ts",
+  "compatibility_date": "2026-09-15",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+
+  // One object per tenant, addressed with getByName("margate" | "soho").
+  // It holds what used to be single-process state on the VPS: the orders
+  // cache, the tablets' WebSockets, statuses, stats and the Square token.
+  "durable_objects": {
+    "bindings": [{ "name": "TENANT_BOARD", "class_name": "TenantBoard" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["TenantBoard"] }
+  ],
+
+  // Cron is UTC-only and London is UTC+1 half the year, so this fires at
+  // both candidate hours and the handler resets only when it is really
+  // 18:00 in London. Replaces the in-process self-rescheduling setTimeout.
+  "triggers": {
+    "crons": ["0 17,18 * * *"]
+  },
+
+  // Not secrets: two public URLs and two flags. Both URLs are unchanged from
+  // the Coolify deployment because the hostname does not move, so Square
+  // needs no dashboard edits at cutover.
+  "vars": {
+    "SQUARE_ENVIRONMENT": "production",
+    "SQUARE_API_VERSION": "2026-01-22",
+    "SQUARE_OAUTH_REDIRECT_URI": "https://portal.riseandbun.co.uk/api/square/oauth/callback",
+    "SQUARE_WEBHOOK_URL": "https://portal.riseandbun.co.uk/api/webhooks/square"
+  },
+
+  "observability": { "enabled": true }
+}

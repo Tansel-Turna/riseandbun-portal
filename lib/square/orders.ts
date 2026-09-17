@@ -1,5 +1,5 @@
-import "server-only";
 import { squareFetch } from "./client";
+import type { SquareTokenStore } from "./token-store";
 import type { TenantId } from "@/lib/tenants";
 
 export type SquareMoney = {
@@ -96,6 +96,7 @@ const LOCATION_CACHE_MS = 5 * 60 * 1000;
 
 export async function listActiveLocations(
   tenant: TenantId,
+  tokens: SquareTokenStore,
 ): Promise<SquareLocation[]> {
   const now = Date.now();
   const cached = locationCache.get(tenant);
@@ -103,7 +104,7 @@ export async function listActiveLocations(
     return cached.locations;
   }
 
-  const data = await squareFetch<ListLocationsResponse>(tenant, "/v2/locations", {
+  const data = await squareFetch<ListLocationsResponse>(tenant, tokens, "/v2/locations", {
     method: "GET",
   });
 
@@ -121,8 +122,9 @@ export function clearLocationCache(tenant: TenantId): void {
 
 export async function getActiveLocationIds(
   tenant: TenantId,
+  tokens: SquareTokenStore,
 ): Promise<string[]> {
-  const locations = await listActiveLocations(tenant);
+  const locations = await listActiveLocations(tenant, tokens);
   if (locations.length === 0) {
     throw new Error("No active Square locations found for this account.");
   }
@@ -145,8 +147,9 @@ function startOfTodayIso(): string {
 
 export async function getTodayOrders(
   tenant: TenantId,
+  tokens: SquareTokenStore,
 ): Promise<SquareOrder[]> {
-  const locationIds = await getActiveLocationIds(tenant);
+  const locationIds = await getActiveLocationIds(tenant, tokens);
   const startAt = startOfTodayIso();
   const endAt = new Date().toISOString();
 
@@ -156,6 +159,7 @@ export async function getTodayOrders(
   do {
     const data: SearchOrdersResponse = await squareFetch<SearchOrdersResponse>(
       tenant,
+      tokens,
       "/v2/orders/search",
       {
         method: "POST",

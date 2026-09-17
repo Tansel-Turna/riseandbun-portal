@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { refreshAllTenantCaches } from "@/lib/realtime/orders-cache";
+import { getBoard } from "@/lib/realtime/board";
+import { TENANT_IDS } from "@/lib/tenants";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -29,21 +30,6 @@ export const runtime = "nodejs";
  */
 
 const RELEVANT_PREFIXES = ["order.", "payment."];
-
-// Bounded LRU-ish set of recently seen event_ids. Square delivers a
-// fresh event_id per event; retries reuse the original id.
-const SEEN_EVENT_IDS = new Set<string>();
-const SEEN_EVENT_IDS_MAX = 500;
-
-function rememberEventId(id: string): boolean {
-  if (SEEN_EVENT_IDS.has(id)) return false;
-  SEEN_EVENT_IDS.add(id);
-  if (SEEN_EVENT_IDS.size > SEEN_EVENT_IDS_MAX) {
-    const first = SEEN_EVENT_IDS.values().next().value;
-    if (first) SEEN_EVENT_IDS.delete(first);
-  }
-  return true;
-}
 
 function verifySignature(
   rawBody: string,
@@ -110,20 +96,25 @@ export async function POST(request: Request) {
     );
   }
 
-  // Idempotency — Square may redeliver the same event_id during the
-  // 24-hour retry window.
-  const eventId = payload.event_id;
-  const isFresh = eventId ? rememberEventId(eventId) : true;
-
   const type = payload.type ?? "";
   const isRelevant = RELEVANT_PREFIXES.some((p) => type.startsWith(p));
 
+  // Idempotency — Square redelivers the same event_id for up to 24 hours.
+  // The check lives in the Durable Object because a Worker isolate is not
+  // guaranteed to be the same one that saw the first delivery.
+  const eventId = payload.event_id;
+  const boards = TENANT_IDS.map((tenant) => getBoard(tenant));
+  const isFresh = eventId
+    ? (await Promise.all(boards.map((b) => b.noteWebhookEvent(eventId)))).some(Boolean)
+    : true;
+
   if (isRelevant && isFresh) {
-    // The webhook subscription is app-level, not merchant-level, so an event
-    // can belong to any connected tenant — refresh all running caches.
-    // Don't await — respond fast so Square doesn't retry. The refresh
-    // will broadcast via the event bus when it completes (~hundreds of ms).
-    refreshAllTenantCaches();
+    // The subscription is app-level, not merchant-level, so the event may
+    // belong to any connected tenant — refresh them all. This is the
+    // real-time path: the DO broadcasts the diff within milliseconds.
+    await Promise.all(
+      TENANT_IDS.map((tenant, i) => boards[i].refreshNow(tenant)),
+    );
   }
 
   return NextResponse.json({

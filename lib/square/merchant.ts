@@ -1,5 +1,5 @@
-import "server-only";
 import { squareFetch } from "./client";
+import type { SquareTokenStore } from "./token-store";
 import type { TenantId } from "@/lib/tenants";
 
 export type SquareMerchant = {
@@ -18,8 +18,9 @@ type ListMerchantsResponse = {
 
 export async function getMerchantInfo(
   tenant: TenantId,
+  tokens: SquareTokenStore,
 ): Promise<SquareMerchant | null> {
-  const data = await squareFetch<ListMerchantsResponse>(tenant, "/v2/merchants", {
+  const data = await squareFetch<ListMerchantsResponse>(tenant, tokens, "/v2/merchants", {
     method: "GET",
   });
   return data.merchant?.[0] ?? null;

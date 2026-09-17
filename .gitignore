@@ -43,3 +43,10 @@ next-env.d.ts
 # encrypted token storage
 /.data
 
+
+# cloudflare
+.open-next
+.wrangler
+.dev.vars
+cloudflare-env.d.ts
+.prod.vars

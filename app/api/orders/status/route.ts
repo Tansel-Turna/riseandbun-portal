@@ -1,14 +1,8 @@
 import { NextResponse } from "next/server";
-import {
-  clearAllStatuses,
-  setOrderStatus,
-} from "@/lib/orders/server-status-store";
-import { recordServed } from "@/lib/orders/stats-store";
-import { getOrdersCache } from "@/lib/realtime/orders-cache";
+import { getBoard } from "@/lib/realtime/board";
 import { tenantFromRequest } from "@/lib/tenants";
 import type { OrderStatus } from "@/lib/orders/types";
 
-export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const VALID_STATUSES: readonly OrderStatus[] = [
@@ -26,11 +20,11 @@ function isOrderStatus(value: unknown): value is OrderStatus {
 }
 
 /**
- * Set an order's status. Authoritative on the server: persists to disk and
- * broadcasts to every connected tablet over the SSE stream.
+ * Set an order's status. The Durable Object is authoritative: it persists to
+ * its own storage and broadcasts to every connected tablet, so two tablets
+ * can never disagree about what is ready.
  *
- * Auth is enforced upstream by `proxy.ts` (this path is not public) — an
- * unauthenticated request gets a 401 before reaching here.
+ * Auth is enforced upstream by `proxy.ts` — this path is not public.
  */
 export async function POST(request: Request) {
   const tenant = tenantFromRequest(request);
@@ -42,40 +36,25 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "bad_json" }, { status: 400 });
   }
 
-  const orderId =
-    body && typeof body === "object" && "orderId" in body
-      ? (body as { orderId: unknown }).orderId
+  const read = (key: string): unknown =>
+    body && typeof body === "object" && key in body
+      ? (body as Record<string, unknown>)[key]
       : undefined;
-  const status =
-    body && typeof body === "object" && "status" in body
-      ? (body as { status: unknown }).status
-      : undefined;
+
+  const orderId = read("orderId");
+  const status = read("status");
+  const createdAt = read("createdAt");
 
   if (typeof orderId !== "string" || !orderId || !isOrderStatus(status)) {
     return NextResponse.json({ error: "invalid_payload" }, { status: 400 });
   }
 
-  const entry = await setOrderStatus(tenant, orderId, status);
-
-  // First time an order reaches "ready" = drink made / served at the bar.
-  // Record it for the daily throughput / on-time stats (idempotent).
-  if (status === "ready") {
-    const bodyCreatedAt =
-      body && typeof body === "object" && "createdAt" in body
-        ? (body as { createdAt: unknown }).createdAt
-        : undefined;
-    // Prefer the createdAt the client already has; fall back to the cache.
-    const createdAt =
-      typeof bodyCreatedAt === "string" && bodyCreatedAt
-        ? bodyCreatedAt
-        : getOrdersCache(tenant)
-            .snapshot()
-            .find((o) => o.id === orderId)?.created_at;
-    if (createdAt) {
-      const prepMs = Date.now() - new Date(createdAt).getTime();
-      await recordServed(tenant, orderId, prepMs);
-    }
-  }
+  const entry = await getBoard(tenant).setStatus(
+    tenant,
+    orderId,
+    status,
+    typeof createdAt === "string" ? createdAt : undefined,
+  );
 
   return NextResponse.json(
     { ok: true, orderId, ...entry },
@@ -83,9 +62,9 @@ export async function POST(request: Request) {
   );
 }
 
-/** Clear all order statuses (manual reset / mock reseed). */
+/** Clear all order statuses (manual reset). */
 export async function DELETE(request: Request) {
-  await clearAllStatuses(tenantFromRequest(request));
+  await getBoard(tenantFromRequest(request)).clearStatuses();
   return NextResponse.json(
     { ok: true },
     { headers: { "Cache-Control": "no-store" } },

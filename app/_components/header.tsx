@@ -6,7 +6,6 @@ import { useRouter } from "next/navigation";
 import { LogOut, PlugZap, X } from "lucide-react";
 import { useConnectionStatus } from "@/lib/square/use-connection-status";
 import { tenantBase } from "@/lib/tenant-client";
-import { MockToolbar } from "./mock-toolbar";
 import { ServiceBar } from "./service-bar";
 
 export function Header() {
@@ -64,7 +63,6 @@ export function Header() {
       </div>
 
       <div className="flex items-center gap-3">
-        <MockToolbar />
 
         <ConnectionBadge
           loading={loading}

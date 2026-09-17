@@ -12,6 +12,9 @@ import { applyStats } from "./client-stats-store";
 import { tenantBase } from "@/lib/tenant-client";
 
 const FALLBACK_POLL_MS = 10_000;
+// A dropped socket retries on this fixed delay; the HTTP fallback covers
+// the gap so the board never goes stale while it is down.
+const RECONNECT_DELAY_MS = 3_000;
 
 type OrdersResponse = {
   orders: SquareOrder[];
@@ -67,7 +70,11 @@ function applyEvent(prev: SquareOrder[], event: StreamEvent): SquareOrder[] {
 export function useOrders() {
   const [state, setState] = useState<State>(initialState);
   const aliveRef = useRef(true);
-  const sourceRef = useRef<EventSource | null>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  // Holds the latest connectSocket so the reconnect timer can call it
+  // without the callback referencing itself while it is being defined.
+  const connectRef = useRef<(() => void) | null>(null);
   const fallbackTimerRef = useRef<number | null>(null);
 
   const fetchOnce = useCallback(async (): Promise<void> => {
@@ -133,15 +140,27 @@ export function useOrders() {
     }
   }, []);
 
-  const connectSse = useCallback(() => {
-    if (sourceRef.current) return;
-    const source = new EventSource(`${tenantBase()}/api/orders/stream`);
-    sourceRef.current = source;
+  /**
+   * The feed is a WebSocket into the tenant's Durable Object. It replaced
+   * SSE so the object can hibernate while the KDS screens stay open; the
+   * event payloads are unchanged, so everything below still patches state
+   * incrementally rather than re-fetching the board.
+   *
+   * EventSource reconnected on its own — a WebSocket does not, so the
+   * reconnect/backoff that used to be the browser's job lives here.
+   */
+  const connectSocket = useCallback(() => {
+    if (socketRef.current) return;
 
-    source.onmessage = (msg) => {
+    const url = new URL(`${tenantBase()}/api/orders/stream`, window.location.href);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(url);
+    socketRef.current = socket;
+
+    socket.onmessage = (msg) => {
       if (!aliveRef.current) return;
       try {
-        const event = JSON.parse(msg.data) as StreamEvent;
+        const event = JSON.parse(msg.data as string) as StreamEvent;
         if (event.type === "ping") return;
 
         // Route status changes to the shared status store (cross-device sync).
@@ -176,40 +195,50 @@ export function useOrders() {
       }
     };
 
-    source.onopen = () => {
+    socket.onopen = () => {
       if (!aliveRef.current) return;
       stopFallbackPolling();
       setState((prev) => ({ ...prev, live: true, error: null }));
     };
 
-    source.onerror = () => {
+    const dropped = () => {
       if (!aliveRef.current) return;
-      // EventSource will auto-retry; until it does, fall back to polling
-      // so the UI never goes stale.
+      socketRef.current = null;
       setState((prev) => ({ ...prev, live: false }));
+      // Keep the board fresh over HTTP while the socket is down, and retry
+      // the socket on a fixed delay. A tablet in the kitchen is on wifi that
+      // drops; it must come back on its own without anyone touching it.
       startFallbackPolling();
+      if (reconnectTimerRef.current === null) {
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (aliveRef.current) connectRef.current?.();
+        }, RECONNECT_DELAY_MS);
+      }
     };
+
+    socket.onerror = dropped;
+    socket.onclose = dropped;
   }, [startFallbackPolling, stopFallbackPolling]);
 
   useEffect(() => {
     aliveRef.current = true;
-     
-    void fetchOnce();
-    connectSse();
+    connectRef.current = connectSocket;
 
-    const onMockChange = () => {
-      void fetchOnce();
-    };
-    window.addEventListener("mock:orders-changed", onMockChange);
+    void fetchOnce();
+    connectSocket();
 
     return () => {
       aliveRef.current = false;
-      window.removeEventListener("mock:orders-changed", onMockChange);
-      sourceRef.current?.close();
-      sourceRef.current = null;
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      socketRef.current?.close();
+      socketRef.current = null;
       stopFallbackPolling();
     };
-  }, [fetchOnce, connectSse, stopFallbackPolling]);
+  }, [fetchOnce, connectSocket, stopFallbackPolling]);
 
   return { ...state, refresh: fetchOnce };
 }

@@ -1,12 +1,16 @@
-import "server-only";
 
 /**
  * Tenant registry — one portal, one Square merchant per shop.
  *
  * Every tenant lives under its own URL prefix (`/margate`, `/soho`) and has
- * fully isolated state: password, Square OAuth token, orders cache/poller,
- * status + stats files. The proxy (proxy.ts) strips the prefix and forwards
- * the tenant id as the `x-tenant` header; server modules read it from there.
+ * fully isolated state: password, Square OAuth token, orders, statuses and
+ * stats — all of which now live in that tenant's Durable Object. The proxy
+ * (proxy.ts) strips the prefix and forwards the tenant id as the `x-tenant`
+ * header; server modules read it from there.
+ *
+ * Kept free of `server-only`: the Worker entrypoint and the Durable Object
+ * both need TENANT_IDS, and neither is a Next server component. Anything
+ * that reads a secret belongs in session.ts, not here.
  */
 
 export const TENANT_IDS = ["margate", "soho"] as const;
@@ -56,14 +60,4 @@ export function listTenants(): TenantConfig[] {
 export function tenantFromRequest(request: Request): TenantId {
   const header = request.headers.get(TENANT_HEADER);
   return isTenantId(header) ? header : "margate";
-}
-
-/** Per-tenant portal password: PORTAL_PASSWORD_<TENANT>, with the original
- *  shared PORTAL_PASSWORD kept as the margate fallback so existing deploys
- *  keep working until the new env vars are set. */
-export function getPortalPassword(tenant: TenantId): string | null {
-  const specific = process.env[`PORTAL_PASSWORD_${tenant.toUpperCase()}`];
-  if (specific) return specific;
-  if (tenant === "margate") return process.env.PORTAL_PASSWORD ?? null;
-  return null;
 }

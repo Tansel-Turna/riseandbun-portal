@@ -1,10 +1,8 @@
-import "server-only";
 import { getOAuthConfig, refreshAccessToken } from "./oauth";
 import {
   isTokenFresh,
-  readToken,
-  writeToken,
   type SquareToken,
+  type SquareTokenStore,
 } from "./token-store";
 import type { TenantId } from "@/lib/tenants";
 
@@ -27,35 +25,31 @@ export class SquareNotConnectedError extends Error {
   }
 }
 
-const inflightRefresh = new Map<TenantId, Promise<SquareToken>>();
-
-async function ensureFreshToken(tenant: TenantId): Promise<SquareToken> {
-  const token = await readToken(tenant);
+/**
+ * Refresh is serialized by the Durable Object itself — every call for a
+ * tenant runs inside that tenant's single-threaded object, so the old
+ * in-flight de-duplication map is no longer needed to stop concurrent
+ * refreshes racing each other.
+ */
+async function ensureFreshToken(
+  tenant: TenantId,
+  tokens: SquareTokenStore,
+): Promise<SquareToken> {
+  const token = await tokens.read();
   if (!token) throw new SquareNotConnectedError();
   if (isTokenFresh(token)) return token;
 
-  let inflight = inflightRefresh.get(tenant);
-  if (!inflight) {
-    inflight = (async () => {
-      try {
-        const refreshed = await refreshAccessToken(tenant, token.refreshToken);
-        const next: SquareToken = {
-          accessToken: refreshed.access_token,
-          refreshToken: refreshed.refresh_token,
-          expiresAt: refreshed.expires_at,
-          merchantId: refreshed.merchant_id,
-          scopes: token.scopes,
-          obtainedAt: new Date().toISOString(),
-        };
-        await writeToken(tenant, next);
-        return next;
-      } finally {
-        inflightRefresh.delete(tenant);
-      }
-    })();
-    inflightRefresh.set(tenant, inflight);
-  }
-  return inflight;
+  const refreshed = await refreshAccessToken(tenant, token.refreshToken);
+  const next: SquareToken = {
+    accessToken: refreshed.access_token,
+    refreshToken: refreshed.refresh_token,
+    expiresAt: refreshed.expires_at,
+    merchantId: refreshed.merchant_id,
+    scopes: token.scopes,
+    obtainedAt: new Date().toISOString(),
+  };
+  await tokens.write(next);
+  return next;
 }
 
 type SquareRequestInit = Omit<RequestInit, "body" | "headers"> & {
@@ -65,11 +59,12 @@ type SquareRequestInit = Omit<RequestInit, "body" | "headers"> & {
 
 export async function squareFetch<T>(
   tenant: TenantId,
+  tokens: SquareTokenStore,
   path: string,
   init: SquareRequestInit = {},
 ): Promise<T> {
   const cfg = getOAuthConfig(tenant);
-  const token = await ensureFreshToken(tenant);
+  const token = await ensureFreshToken(tenant, tokens);
   const { body, headers, ...rest } = init;
 
   const response = await fetch(`${cfg.baseUrl}${path}`, {

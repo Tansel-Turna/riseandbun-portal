@@ -1,7 +1,7 @@
-import "server-only";
 import { listCatalog } from "./catalog";
 import type { SquareOrder } from "./orders";
 import { getTenant, type TenantId } from "@/lib/tenants";
+import type { SquareTokenStore } from "./token-store";
 
 /**
  * Maps a tenant's Square catalog category (see `foodCategoryName` in
@@ -20,9 +20,12 @@ const inflight = new Map<TenantId, Promise<Set<string>>>();
  * membership lives on the parent ITEM — so we resolve every variation id
  * belonging to an item in the food category.
  */
-async function fetchFoodVariationIds(tenant: TenantId): Promise<Set<string>> {
+async function fetchFoodVariationIds(
+  tenant: TenantId,
+  tokens: SquareTokenStore,
+): Promise<Set<string>> {
   const foodCategoryName = getTenant(tenant).foodCategoryName;
-  const objects = await listCatalog(tenant, ["ITEM", "CATEGORY"]);
+  const objects = await listCatalog(tenant, tokens, ["ITEM", "CATEGORY"]);
 
   const foodCategoryIds = new Set(
     objects
@@ -53,6 +56,7 @@ async function fetchFoodVariationIds(tenant: TenantId): Promise<Set<string>> {
  */
 export async function getFoodVariationIds(
   tenant: TenantId,
+  tokens: SquareTokenStore,
 ): Promise<Set<string>> {
   const now = Date.now();
   const cached = cache.get(tenant);
@@ -61,7 +65,7 @@ export async function getFoodVariationIds(
   }
   let pending = inflight.get(tenant);
   if (!pending) {
-    pending = fetchFoodVariationIds(tenant)
+    pending = fetchFoodVariationIds(tenant, tokens)
       .then((ids) => {
         cache.set(tenant, { ids, at: Date.now() });
         return ids;
@@ -84,8 +88,9 @@ export async function getFoodVariationIds(
 export async function markFoodLineItems(
   tenant: TenantId,
   orders: SquareOrder[],
+  tokens: SquareTokenStore,
 ): Promise<SquareOrder[]> {
-  const foodVariationIds = await getFoodVariationIds(tenant);
+  const foodVariationIds = await getFoodVariationIds(tenant, tokens);
   if (foodVariationIds.size === 0) return orders;
 
   return orders.map((order) => ({

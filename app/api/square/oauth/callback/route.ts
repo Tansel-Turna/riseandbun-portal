@@ -1,9 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { exchangeCodeForToken } from "@/lib/square/oauth";
-import { writeToken } from "@/lib/square/token-store";
-import { clearLocationCache, listActiveLocations } from "@/lib/square/orders";
-import { getMerchantInfo } from "@/lib/square/merchant";
+import { getBoard } from "@/lib/realtime/board";
 import { publicUrl } from "@/lib/http/origin";
 import { isTenantId, type TenantId } from "@/lib/tenants";
 
@@ -55,7 +53,11 @@ export async function GET(request: NextRequest) {
       "/api/square/oauth/callback",
     ).toString();
     const tokenResponse = await exchangeCodeForToken(tenant, code, redirectUri);
-    await writeToken(tenant, {
+
+    // The token belongs to the tenant's Durable Object — it is the only
+    // thing that talks to Square, so it is the only thing that holds it.
+    const board = getBoard(tenant);
+    await board.setToken(tenant, {
       accessToken: tokenResponse.access_token,
       refreshToken: tokenResponse.refresh_token,
       expiresAt: tokenResponse.expires_at,
@@ -63,16 +65,13 @@ export async function GET(request: NextRequest) {
       obtainedAt: new Date().toISOString(),
     });
 
-    clearLocationCache(tenant);
-
-    const [merchant, locations] = await Promise.all([
-      getMerchantInfo(tenant),
-      listActiveLocations(tenant),
-    ]);
+    const info = await board.connectionInfo(tenant);
+    const merchant = info.merchant;
+    const locations = info.locations;
 
     console.log(`\n========== Square Connected (${tenant}) ==========`);
     console.log(`Merchant ID:   ${tokenResponse.merchant_id}`);
-    console.log(`Business name: ${merchant?.business_name ?? "(unknown)"}`);
+    console.log(`Business name: ${merchant?.businessName ?? "(unknown)"}`);
     console.log(`Country:       ${merchant?.country ?? "—"}`);
     console.log(`Currency:      ${merchant?.currency ?? "—"}`);
     console.log(`Token expires: ${tokenResponse.expires_at}`);
