@@ -98,28 +98,30 @@ export async function POST(request: Request) {
 
   const type = payload.type ?? "";
   const isRelevant = RELEVANT_PREFIXES.some((p) => type.startsWith(p));
-
-  // Idempotency — Square redelivers the same event_id for up to 24 hours.
-  // The check lives in the Durable Object because a Worker isolate is not
-  // guaranteed to be the same one that saw the first delivery.
-  const eventId = payload.event_id;
-  const boards = TENANT_IDS.map((tenant) => getBoard(tenant));
-  const isFresh = eventId
-    ? (await Promise.all(boards.map((b) => b.noteWebhookEvent(eventId)))).some(Boolean)
-    : true;
-
-  if (isRelevant && isFresh) {
-    // The subscription is app-level, not merchant-level, so the event may
-    // belong to any connected tenant — refresh them all. This is the
-    // real-time path: the DO broadcasts the diff within milliseconds.
-    await Promise.all(
-      TENANT_IDS.map((tenant, i) => boards[i].refreshNow(tenant)),
-    );
+  if (!isRelevant) {
+    return NextResponse.json({ ok: true, handled: false, duplicate: false });
   }
+
+  // The subscription is app-level, not merchant-level, so each tenant's
+  // Durable Object checks whether `merchant_id` is its own; only the owner
+  // dedupes and refreshes. Idempotency lives there too — Square redelivers
+  // the same event_id for up to 24 hours, and a Worker isolate is not
+  // guaranteed to be the one that saw the first delivery. This is the
+  // real-time path: the DO broadcasts the diff within milliseconds.
+  const results = await Promise.all(
+    TENANT_IDS.map((tenant) =>
+      getBoard(tenant).handleWebhookEvent(
+        tenant,
+        payload.event_id,
+        payload.merchant_id,
+      ),
+    ),
+  );
+  const owners = results.filter((r) => r.owned);
 
   return NextResponse.json({
     ok: true,
-    handled: isRelevant,
-    duplicate: !isFresh,
+    handled: owners.length > 0,
+    duplicate: owners.length > 0 && owners.every((r) => !r.fresh),
   });
 }

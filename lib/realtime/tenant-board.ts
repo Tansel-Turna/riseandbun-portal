@@ -375,12 +375,12 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
       this.kvPut("ready", true);
       this.kvDelete("lastError");
 
-      // Self-prune statuses to live orders so the table never grows
-      // unbounded between the 18:00 resets.
-      for (const id of Object.keys(this.statusMap())) {
-        if (!seen.has(id)) {
-          this.ctx.storage.sql.exec("DELETE FROM statuses WHERE order_id = ?", id);
-        }
+      // Self-prune statuses of orders that left the board so the table never
+      // grows unbounded between the 18:00 resets. Deleting by key rather than
+      // scanning the table: this runs on every alarm and every webhook, and
+      // rows_read bills each scanned row.
+      for (const id of removed) {
+        this.ctx.storage.sql.exec("DELETE FROM statuses WHERE order_id = ?", id);
       }
 
       if (!wasReady) {
@@ -477,11 +477,34 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
   // ------------------------------------------------------------- webhooks
 
   /**
+   * The Square subscription is app-level, so every tenant's object is offered
+   * every event. Only the one holding that merchant's token dedupes and
+   * refreshes; the others stop after a single token read. An event without
+   * a merchant_id, or a token saved without one, falls back to refreshing.
+   */
+  async handleWebhookEvent(
+    tenant: TenantId,
+    eventId: string | undefined,
+    merchantId: string | undefined,
+  ): Promise<{ owned: boolean; fresh: boolean }> {
+    const token = await this.tokens().read();
+    // Not connected: a refresh could only fail.
+    if (!token) return { owned: false, fresh: false };
+    if (merchantId && token.merchantId && token.merchantId !== merchantId) {
+      return { owned: false, fresh: false };
+    }
+
+    const fresh = eventId ? this.noteWebhookEvent(eventId) : true;
+    if (fresh) await this.refreshNow(tenant);
+    return { owned: true, fresh };
+  }
+
+  /**
    * Square retries a failed delivery for 24 hours reusing the original
    * event_id, so dedupe has to outlive an eviction — hence a table rather
    * than the in-memory Set this replaces.
    */
-  async noteWebhookEvent(eventId: string): Promise<boolean> {
+  private noteWebhookEvent(eventId: string): boolean {
     const cutoff = Date.now() - SEEN_EVENT_TTL_MS;
     this.ctx.storage.sql.exec("DELETE FROM seen_events WHERE seen_at < ?", cutoff);
 
