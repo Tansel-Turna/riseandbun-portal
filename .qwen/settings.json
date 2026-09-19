@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "disabled": [
+      "bailian-cli",
+      "bailian-finetune",
+      "bailian-gen",
+      "bailian-managed-agent",
+      "bailian-protocol"
+    ]
+  },
+  "$version": 4
+}

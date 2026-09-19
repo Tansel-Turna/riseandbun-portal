@@ -106,6 +106,10 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
           event_id TEXT PRIMARY KEY,
           seen_at  INTEGER NOT NULL
         );
+        -- Every webhook prunes by seen_at. Without this index that DELETE
+        -- scans the whole 24h table, and rows_read bills scanned rows: it
+        -- blew the free tier's 5M/day on 2026-09-19.
+        CREATE INDEX IF NOT EXISTS seen_events_seen_at ON seen_events (seen_at);
       `);
     });
   }
