@@ -65,7 +65,8 @@ export default {
   },
 
   /**
-   * Close of day: clear every tenant's order statuses and daily stats.
+   * Close the daily stats. Each board expires orders and their statuses
+   * together at the start of the next London calendar day.
    * The cron fires at 17:00 and 18:00 UTC; only one of them is 18:00 in
    * London, so the other is a no-op.
    */
@@ -76,6 +77,6 @@ export default {
     await Promise.all(
       TENANT_IDS.map((tenant) => env.TENANT_BOARD.getByName(tenant).resetDaily()),
     );
-    console.log("[daily-reset] statuses + stats cleared (18:00 Europe/London)");
+    console.log("[daily-reset] stats cleared (18:00 Europe/London)");
   },
 } satisfies ExportedHandler<CloudflareEnv>;

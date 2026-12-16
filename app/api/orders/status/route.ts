@@ -55,6 +55,9 @@ export async function POST(request: Request) {
     status,
     typeof createdAt === "string" ? createdAt : undefined,
   );
+  if (!entry) {
+    return NextResponse.json({ error: "stale_order" }, { status: 409 });
+  }
 
   return NextResponse.json(
     { ok: true, orderId, ...entry },

@@ -69,6 +69,8 @@ export async function squareFetch<T>(
 
   const response = await fetch(`${cfg.baseUrl}${path}`, {
     ...rest,
+    // A stalled Square request would also block the shop's queued updates.
+    signal: rest.signal ?? AbortSignal.timeout(8_000),
     headers: {
       Authorization: `Bearer ${token.accessToken}`,
       "Square-Version": cfg.apiVersion,

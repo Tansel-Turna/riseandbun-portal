@@ -13,9 +13,10 @@ import {
   type SquareTokenStore,
 } from "@/lib/square/token-store";
 import { LATE_MIN } from "@/lib/orders/metrics";
+import { londonDay, londonMidnightIso } from "@/lib/orders/business-day";
 import { populateProcessEnv } from "@/lib/cloudflare/process-env";
-import type { OrderStatus, PublicStats, StatusMap } from "@/lib/orders/types";
-import type { TenantId } from "@/lib/tenants";
+import type { OrderStatus, PublicStats, StatusEntry, StatusMap } from "@/lib/orders/types";
+import { isTenantId, type TenantId } from "@/lib/tenants";
 
 const LATE_MS = LATE_MIN * 60_000;
 
@@ -27,6 +28,7 @@ function orderFingerprint(order: SquareOrder): string {
     order.updated_at ?? "",
     order.state ?? "",
     (order.line_items ?? []).length,
+    (order.line_items ?? []).map((item) => item.is_food ? "1" : "0").join(""),
   ].join("|");
 }
 
@@ -51,18 +53,21 @@ function orderFingerprint(order: SquareOrder): string {
 // Keep it >= ~20s: a shorter period never lets the DO hibernate, and
 // resident duration is what blows the free-tier GB-s budget.
 const POLL_INTERVAL_MS = 30_000;
+const MAX_CACHE_AGE_MS = 15_000;
 
 const SEEN_EVENT_TTL_MS = 24 * 60 * 60 * 1000; // Square retries for 24h
 
 export type OrderEvent =
   | {
       type: "snapshot";
+      day: string;
+      capturedAt: string;
       orders: SquareOrder[];
       statuses: StatusMap;
       stats: PublicStats;
       at: string;
     }
-  | { type: "upsert"; order: SquareOrder; at: string }
+  | { type: "upsert"; order: SquareOrder; status?: StatusEntry; at: string }
   | { type: "remove"; orderId: string; at: string }
   | { type: "status"; orderId: string; status: OrderStatus; updatedAt: string }
   | { type: "status-reset"; at: string }
@@ -86,6 +91,11 @@ type DailyStats = {
 };
 
 export class TenantBoard extends DurableObject<CloudflareEnv> {
+  private refreshTask: Promise<boolean> | null = null;
+  private followUpQueued = false;
+  private pendingEvents = new Map<string, Promise<boolean>>();
+  private connectionGeneration = 0;
+
   constructor(ctx: DurableObjectState, env: CloudflareEnv) {
     super(ctx, env);
 
@@ -144,6 +154,48 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
     return this.kvGet<TenantId>("tenant") ?? "margate";
   }
 
+  private rememberTenant(tenant: TenantId): void {
+    if (this.kvGet<TenantId>("tenant") !== tenant) this.kvPut("tenant", tenant);
+  }
+
+  // Square returns paid tickets throughout the day. Keep the bar's completion
+  // records for exactly that window, even when a search temporarily omits one.
+  private ensureDay(): string {
+    const today = londonDay();
+    const stored = this.kvGet<string>("boardDay");
+    if (stored === today) return today;
+
+    // Preserve the existing day's board on the first deployment of this code.
+    const midnight = londonMidnightIso();
+    const fetchedAt = this.kvGet<string>("lastFetchedAt");
+    this.kvPut("boardDay", today);
+    this.ctx.storage.sql.exec("DELETE FROM statuses WHERE updated_at < ?", midnight);
+    if (!stored && fetchedAt && Date.parse(fetchedAt) >= Date.parse(midnight)) {
+      return today;
+    }
+
+    this.kvDelete("orders");
+    this.kvDelete("lastFetchedAt");
+    this.kvDelete("lastError");
+    this.kvPut("ready", false);
+    this.broadcast({
+      type: "snapshot",
+      day: today,
+      capturedAt: new Date().toISOString(),
+      orders: [],
+      statuses: {},
+      stats: TenantBoard.toPublicStats(this.dailyStats()),
+      at: new Date().toISOString(),
+    });
+    return today;
+  }
+
+  private needsRefresh(): boolean {
+    const last = Date.parse(this.kvGet<string>("lastFetchedAt") ?? "");
+    return !this.kvGet<boolean>("ready") || !Number.isFinite(last) ||
+      Date.now() - last >= MAX_CACHE_AGE_MS;
+  }
+
   // ------------------------------------------------------------ statuses
 
   private statusMap(): StatusMap {
@@ -164,13 +216,9 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
 
   // --------------------------------------------------------------- stats
 
-  private static londonDate(): string {
-    return new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" });
-  }
-
   private static emptyStats(): DailyStats {
     return {
-      date: TenantBoard.londonDate(),
+      date: londonDay(),
       servedIds: {},
       served: 0,
       late: 0,
@@ -181,7 +229,7 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
   /** Reads today's counters, rolling over automatically at the London midnight. */
   private dailyStats(): DailyStats {
     const stored = this.kvGet<DailyStats>("stats");
-    if (!stored || stored.date !== TenantBoard.londonDate()) {
+    if (!stored || stored.date !== londonDay()) {
       const fresh = TenantBoard.emptyStats();
       this.kvPut("stats", fresh);
       return fresh;
@@ -212,6 +260,9 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
 
+    const tenant = new URL(request.url).pathname.split("/")[1];
+    if (isTenantId(tenant)) this.rememberTenant(tenant);
+    const day = this.ensureDay();
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
 
@@ -222,15 +273,17 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
       server.send(
         JSON.stringify({
           type: "snapshot",
+          day,
+          capturedAt: new Date().toISOString(),
           orders: snapshot,
           statuses: this.statusMap(),
           stats: TenantBoard.toPublicStats(this.dailyStats()),
           at: this.kvGet<string>("lastFetchedAt") ?? new Date().toISOString(),
         } satisfies OrderEvent),
       );
-    } else {
-      // Nothing cached yet — pull now so this tablet is not staring at an
-      // empty board while it waits for the reconciliation alarm.
+    }
+    if (this.needsRefresh()) {
+      // The first HTTP request and socket upgrade share this pull.
       void this.refreshNow();
     }
 
@@ -278,8 +331,9 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
   }
 
   async alarm(): Promise<void> {
+    if (!this.ctx.getWebSockets().length) return;
     try {
-      await this.refreshNow();
+      if (this.needsRefresh()) await this.refreshNow();
     } finally {
       // Keep reconciling only while something is watching. With no tablets
       // connected there is nobody to broadcast to, so let the object go
@@ -312,11 +366,15 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
   async setToken(tenant: TenantId, token: SquareToken): Promise<void> {
     this.kvPut("tenant", tenant);
     this.kvPut("squareToken", await encryptToken(token, this.env.AUTH_SECRET));
+    this.connectionGeneration++;
+    this.kvDelete("lastFetchedAt");
   }
 
   async clearToken(): Promise<void> {
+    this.connectionGeneration++;
     this.kvDelete("squareToken");
     this.kvDelete("orders");
+    this.kvDelete("lastFetchedAt");
     this.kvPut("ready", false);
   }
 
@@ -340,15 +398,41 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
 
   // -------------------------------------------------------------- refresh
 
-  /** Called by the alarm, by a fresh subscriber, and by the Square webhook. */
-  async refreshNow(tenant?: TenantId): Promise<void> {
-    if (tenant) this.kvPut("tenant", tenant);
+  // HTTP, socket and alarm reads share a pull. A webhook arriving mid-search
+  // needs a NEW search (the current one already chose its end time). Collapse
+  // the entire burst into one trailing pull, without delaying the first one.
+  private refreshNow(fromWebhook = false): Promise<boolean> {
+    const previous = this.refreshTask;
+    if (previous && (!fromWebhook || this.followUpQueued)) return previous;
+    this.followUpQueued = Boolean(previous);
+    const run = async () => {
+      if (previous) await previous;
+      this.followUpQueued = false;
+      return this.pullOrders();
+    };
+    const task = run().finally(() => {
+      if (this.refreshTask === task) this.refreshTask = null;
+    });
+    this.refreshTask = task;
+    return task;
+  }
+
+  private async pullOrders(): Promise<boolean> {
+    const day = this.ensureDay();
+    const generation = this.connectionGeneration;
     const id = this.tenantId();
 
     try {
-      const fresh = (
-        await markFoodLineItems(id, await getTodayOrders(id, this.tokens()), this.tokens())
-      ).filter(orderHasNonFoodItem);
+      const orders = await getTodayOrders(id, this.tokens());
+      const marked = await markFoodLineItems(id, orders, this.tokens());
+      if (generation !== this.connectionGeneration || day !== this.ensureDay()) {
+        return false;
+      }
+      const midnight = Date.parse(londonMidnightIso());
+      const fresh = marked.filter((order) =>
+        (!order.created_at || Date.parse(order.created_at) >= midnight) &&
+        orderHasNonFoodItem(order),
+      );
 
       const previous = this.kvGet<SquareOrder[]>("orders") ?? [];
       const prevFingerprints = new Map(
@@ -370,38 +454,44 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
 
       // Persist before broadcasting: if the object is evicted mid-flight the
       // next subscriber must still see the orders the tablets were shown.
-      this.kvPut("orders", fresh);
+      if (!wasReady || upserts.length || removed.length) this.kvPut("orders", fresh);
       this.kvPut("lastFetchedAt", at);
-      this.kvPut("ready", true);
-      this.kvDelete("lastError");
-
-      // Self-prune statuses of orders that left the board so the table never
-      // grows unbounded between the 18:00 resets. Deleting by key rather than
-      // scanning the table: this runs on every alarm and every webhook, and
-      // rows_read bills each scanned row.
-      for (const id of removed) {
-        this.ctx.storage.sql.exec("DELETE FROM statuses WHERE order_id = ?", id);
-      }
+      if (!wasReady) this.kvPut("ready", true);
+      if (this.kvGet("lastError")) this.kvDelete("lastError");
 
       if (!wasReady) {
         this.broadcast({
           type: "snapshot",
+          day,
+          capturedAt: at,
           orders: fresh,
           statuses: this.statusMap(),
           stats: TenantBoard.toPublicStats(this.dailyStats()),
           at,
         });
       } else {
-        for (const order of upserts) this.broadcast({ type: "upsert", order, at });
+        for (const order of upserts) {
+          // A temporarily omitted ticket may already have been served. Deliver
+          // that fact with the card, before a tablet can render it as pending.
+          const status = this.ctx.storage.sql
+            .exec<StatusEntry>(
+              "SELECT status, updated_at AS updatedAt FROM statuses WHERE order_id = ?",
+              order.id,
+            ).toArray()[0];
+          this.broadcast({ type: "upsert", order, status, at });
+        }
         for (const id of removed) this.broadcast({ type: "remove", orderId: id, at });
       }
+      return true;
     } catch (error) {
+      if (generation !== this.connectionGeneration || day !== londonDay()) return false;
       const message =
         error instanceof Error ? error.message : "Unknown refresh error";
       this.kvPut("lastError", message);
       if (!(error instanceof SquareNotConnectedError)) {
         console.error(`[tenant-board] ${this.tenantId()} refresh failed:`, message);
       }
+      return false;
     }
   }
 
@@ -412,8 +502,12 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
     orderId: string,
     status: OrderStatus,
     createdAt?: string,
-  ): Promise<{ status: OrderStatus; updatedAt: string }> {
-    this.kvPut("tenant", tenant);
+  ): Promise<StatusEntry | null> {
+    this.rememberTenant(tenant);
+    const day = this.ensureDay();
+    if (createdAt && (
+      !Number.isFinite(Date.parse(createdAt)) || londonDay(new Date(createdAt)) !== day
+    )) return null;
     const updatedAt = new Date().toISOString();
 
     this.ctx.storage.sql.exec(
@@ -463,14 +557,13 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
     this.broadcast({ type: "status-reset", at: new Date().toISOString() });
   }
 
-  /** 18:00 Europe/London close-of-day, driven by the Worker's cron trigger. */
+  /** Close the stats at 18:00. Tickets stay completed through London midnight. */
   async resetDaily(): Promise<void> {
-    this.ctx.storage.sql.exec("DELETE FROM statuses");
+    this.ensureDay();
     const fresh = TenantBoard.emptyStats();
     this.kvPut("stats", fresh);
 
     const at = new Date().toISOString();
-    this.broadcast({ type: "status-reset", at });
     this.broadcast({ type: "stats", stats: TenantBoard.toPublicStats(fresh), at });
   }
 
@@ -486,7 +579,7 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
     tenant: TenantId,
     eventId: string | undefined,
     merchantId: string | undefined,
-  ): Promise<{ owned: boolean; fresh: boolean }> {
+  ): Promise<{ owned: boolean; fresh: boolean; failed?: boolean }> {
     const token = await this.tokens().read();
     // Not connected: a refresh could only fail.
     if (!token) return { owned: false, fresh: false };
@@ -494,9 +587,28 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
       return { owned: false, fresh: false };
     }
 
-    const fresh = eventId ? this.noteWebhookEvent(eventId) : true;
-    if (fresh) await this.refreshNow(tenant);
-    return { owned: true, fresh };
+    this.rememberTenant(tenant);
+    if (eventId) {
+      const pending = this.pendingEvents.get(eventId);
+      if (pending) return { owned: true, fresh: false, failed: !(await pending) };
+      if (this.webhookSeen(eventId)) return { owned: true, fresh: false };
+    }
+
+    const task = this.refreshNow(true);
+    if (eventId) this.pendingEvents.set(eventId, task);
+    try {
+      if (!(await task)) return { owned: true, fresh: true, failed: true };
+      if (eventId) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO seen_events (event_id, seen_at) VALUES (?, ?)",
+          eventId,
+          Date.now(),
+        );
+      }
+      return { owned: true, fresh: true };
+    } finally {
+      if (eventId) this.pendingEvents.delete(eventId);
+    }
   }
 
   /**
@@ -504,42 +616,45 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
    * event_id, so dedupe has to outlive an eviction — hence a table rather
    * than the in-memory Set this replaces.
    */
-  private noteWebhookEvent(eventId: string): boolean {
+  private webhookSeen(eventId: string): boolean {
     const cutoff = Date.now() - SEEN_EVENT_TTL_MS;
     this.ctx.storage.sql.exec("DELETE FROM seen_events WHERE seen_at < ?", cutoff);
 
-    const already = this.ctx.storage.sql
+    return this.ctx.storage.sql
       .exec<{ n: number }>(
         "SELECT COUNT(*) AS n FROM seen_events WHERE event_id = ?",
         eventId,
       )
-      .one().n;
-    if (already > 0) return false;
-
-    this.ctx.storage.sql.exec(
-      "INSERT INTO seen_events (event_id, seen_at) VALUES (?, ?)",
-      eventId,
-      Date.now(),
-    );
-    return true;
+      .one().n > 0;
   }
 
   // --------------------------------------------------------------- reads
 
   async getSnapshot(tenant: TenantId): Promise<{
+    day: string;
+    capturedAt: string;
     orders: SquareOrder[];
     statuses: StatusMap;
     stats: PublicStats;
     fetchedAt: string | null;
     ready: boolean;
+    error?: "not_connected" | "refresh_failed";
   }> {
-    this.kvPut("tenant", tenant);
+    this.rememberTenant(tenant);
+    this.ensureDay();
+    if (this.needsRefresh()) await this.refreshNow();
+    const day = this.ensureDay();
+    const ready = this.kvGet<boolean>("ready") ?? false;
+    const failed = !ready || Boolean(this.kvGet("lastError"));
     return {
+      day,
+      capturedAt: new Date().toISOString(),
       orders: this.kvGet<SquareOrder[]>("orders") ?? [],
       statuses: this.statusMap(),
       stats: TenantBoard.toPublicStats(this.dailyStats()),
       fetchedAt: this.kvGet<string>("lastFetchedAt"),
-      ready: this.kvGet<boolean>("ready") ?? false,
+      ready,
+      error: !failed ? undefined : this.kvGet("squareToken") ? "refresh_failed" : "not_connected",
     };
   }
 
@@ -551,7 +666,7 @@ export class TenantBoard extends DurableObject<CloudflareEnv> {
     locations: { id: string; name?: string; timezone?: string }[];
     expiresAt: string | null;
   }> {
-    this.kvPut("tenant", tenant);
+    this.rememberTenant(tenant);
     const token = await this.tokens().read();
     if (!token) {
       return { connected: false, fresh: false, merchant: null, locations: [], expiresAt: null };

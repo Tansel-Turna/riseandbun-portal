@@ -1,4 +1,5 @@
 import { squareFetch } from "./client";
+import { londonMidnightIso } from "@/lib/orders/business-day";
 import type { SquareTokenStore } from "./token-store";
 import type { TenantId } from "@/lib/tenants";
 
@@ -131,29 +132,16 @@ export async function getActiveLocationIds(
   return locations.map((loc) => loc.id);
 }
 
-function startOfTodayIso(): string {
-  const now = new Date();
-  const start = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-    0,
-    0,
-    0,
-    0,
-  );
-  return start.toISOString();
-}
-
 export async function getTodayOrders(
   tenant: TenantId,
   tokens: SquareTokenStore,
 ): Promise<SquareOrder[]> {
   const locationIds = await getActiveLocationIds(tenant, tokens);
-  const startAt = startOfTodayIso();
-  const endAt = new Date().toISOString();
+  const now = new Date();
+  const startAt = londonMidnightIso(now);
+  const endAt = now.toISOString();
 
-  const orders: SquareOrder[] = [];
+  const orders = new Map<string, SquareOrder>();
   let cursor: string | undefined;
 
   do {
@@ -188,13 +176,17 @@ export async function getTodayOrders(
       },
     );
 
-    if (data.orders?.length) {
-      orders.push(...data.orders);
+    // If a page overlaps its predecessor, keep one card at the newest version.
+    for (const order of data.orders ?? []) {
+      const existing = orders.get(order.id);
+      if (!existing || (order.version ?? 0) > (existing.version ?? 0)) {
+        orders.set(order.id, order);
+      }
     }
     cursor = data.cursor;
   } while (cursor);
 
-  return orders.map(enrichOrder);
+  return Array.from(orders.values(), enrichOrder);
 }
 
 function enrichOrder(order: SquareOrder): SquareOrder {

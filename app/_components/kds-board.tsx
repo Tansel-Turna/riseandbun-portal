@@ -3,7 +3,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Coffee, PackageCheck, PlugZap, Undo2 } from "lucide-react";
 import { useOrdersContext } from "@/lib/orders/orders-context";
-import { pruneStatuses, setOrderStatus, useStatusMap } from "@/lib/orders/status-store";
+import {
+  dismissStatusError,
+  setOrderStatus,
+  useStatusError,
+  useStatusMap,
+} from "@/lib/orders/status-store";
 import { tenantBase } from "@/lib/tenant-client";
 import type { SquareOrder } from "@/lib/square/orders";
 import type { StatusEntry } from "@/lib/orders/types";
@@ -15,18 +20,13 @@ export function KdsBoard() {
   const { orders, fetchedAt, loading, error, notConnected, refresh } =
     useOrdersContext();
   const statuses = useStatusMap();
+  const statusError = useStatusError();
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(interval);
   }, []);
-
-  useEffect(() => {
-    if (orders.length === 0) return;
-    const ids = new Set(orders.map((o) => o.id));
-    pruneStatuses(ids);
-  }, [orders]);
 
   const { active, completed } = useMemo(() => {
     const activeOrders: SquareOrder[] = [];
@@ -76,6 +76,16 @@ export function KdsBoard() {
           </span>
         </div>
 
+        {statusError && (
+          <div role="alert" className="mb-4 flex items-center justify-between gap-4 rounded-lg bg-[var(--status-late-bg)] p-3 text-sm text-[var(--status-late-fg)]">
+            {statusError}
+            <button type="button" onClick={dismissStatusError} className="font-semibold underline">
+              Dismiss
+            </button>
+          </div>
+        )}
+        {error && !notConnected && <ErrorCard message={error} onRetry={refresh} />}
+
         <div className="flex min-h-[60vh] flex-1 flex-col">
           {notConnected ? (
             <CenteredFill>
@@ -83,12 +93,12 @@ export function KdsBoard() {
             </CenteredFill>
           ) : loading && active.length === 0 ? (
             <SkeletonGrid />
-          ) : error ? (
-            <ErrorCard message={error} onRetry={refresh} />
           ) : active.length === 0 ? (
-            <CenteredFill>
-              <EmptyState fetchedAt={fetchedAt} />
-            </CenteredFill>
+            !error && (
+              <CenteredFill>
+                <EmptyState fetchedAt={fetchedAt} />
+              </CenteredFill>
+            )
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {active.map((order) => (
@@ -273,7 +283,7 @@ function ErrorCard({
   onRetry: () => void;
 }) {
   return (
-    <div className="animate-fade-in flex items-start gap-3 rounded-xl border border-[var(--status-late-border)]/40 bg-[var(--status-late-bg)] p-4">
+    <div role="alert" className="animate-fade-in mb-4 flex items-start gap-3 rounded-xl border border-[var(--status-late-border)]/40 bg-[var(--status-late-bg)] p-4">
       <div className="mt-0.5 shrink-0 text-[var(--status-late-fg)]">
         <AlertTriangle size={20} strokeWidth={2} aria-hidden="true" />
       </div>

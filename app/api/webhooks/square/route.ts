@@ -15,8 +15,7 @@ export const runtime = "nodejs";
  * (set in Square Dashboard → Webhooks → Subscriptions).
  *
  * On a verified `order.*` or `payment.*` event we kick the
- * server-side cache to refresh now — the diff will broadcast to
- * every connected SSE client within milliseconds.
+ * server-side cache to refresh now and send changes over WebSocket.
  *
  * Square retries failed deliveries for up to 24 hours, so we
  * dedupe by `event_id` to avoid double-processing.
@@ -118,6 +117,10 @@ export async function POST(request: Request) {
     ),
   );
   const owners = results.filter((r) => r.owned);
+  // A failed search must remain eligible for Square redelivery.
+  if (owners.some((r) => r.failed)) {
+    return NextResponse.json({ error: "refresh_failed" }, { status: 503 });
+  }
 
   return NextResponse.json({
     ok: true,

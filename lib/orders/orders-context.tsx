@@ -4,9 +4,9 @@ import { createContext, useContext } from "react";
 import { useOrders } from "./use-orders";
 
 /**
- * Shares a single `useOrders()` subscription (one SSE connection) across the
+ * Shares a single `useOrders()` subscription (one WebSocket) across the
  * header service bar and the board. Without this, each component that needs
- * orders would open its own EventSource — doubling connections per tablet.
+ * orders would open its own live stream, doubling connections per tablet.
  */
 
 type OrdersValue = ReturnType<typeof useOrders>;

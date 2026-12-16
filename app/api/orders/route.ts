@@ -13,14 +13,26 @@ export async function GET(request: Request) {
   const tenant = tenantFromRequest(request);
 
   const snapshot = await getBoard(tenant).getSnapshot(tenant);
+  if (snapshot.error && !snapshot.ready) {
+    return NextResponse.json(
+      { error: snapshot.error },
+      {
+        status: snapshot.error === "not_connected" ? 409 : 503,
+        headers: { "Cache-Control": "no-store" },
+      },
+    );
+  }
 
   return NextResponse.json(
     {
+      day: snapshot.day,
+      capturedAt: snapshot.capturedAt,
       orders: snapshot.orders,
       statuses: snapshot.statuses,
       stats: snapshot.stats,
       fetchedAt: snapshot.fetchedAt,
       cached: snapshot.ready,
+      error: snapshot.error,
     },
     { headers: { "Cache-Control": "no-store" } },
   );
