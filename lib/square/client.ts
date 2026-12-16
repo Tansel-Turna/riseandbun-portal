@@ -67,27 +67,34 @@ export async function squareFetch<T>(
   const token = await ensureFreshToken(tenant, tokens);
   const { body, headers, ...rest } = init;
 
-  const response = await fetch(`${cfg.baseUrl}${path}`, {
-    ...rest,
-    // A stalled Square request would also block the shop's queued updates.
-    signal: rest.signal ?? AbortSignal.timeout(8_000),
-    headers: {
-      Authorization: `Bearer ${token.accessToken}`,
-      "Square-Version": cfg.apiVersion,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      ...headers,
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: "no-store",
-  });
+  // Bound the full read, but release the timer as soon as the body settles.
+  // A pending timeout can keep a Durable Object invocation alive after a reply.
+  const controller = rest.signal ? null : new AbortController();
+  const timeout = controller && setTimeout(() => controller.abort(), 8_000);
+  try {
+    const response = await fetch(`${cfg.baseUrl}${path}`, {
+      ...rest,
+      signal: rest.signal ?? controller?.signal,
+      headers: {
+        Authorization: `Bearer ${token.accessToken}`,
+        "Square-Version": cfg.apiVersion,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    });
 
-  const text = await response.text();
-  const json: unknown = text ? JSON.parse(text) : {};
+    const text = await response.text();
+    const json: unknown = text ? JSON.parse(text) : {};
 
-  if (!response.ok) {
-    throw new SquareApiError(response.status, json);
+    if (!response.ok) {
+      throw new SquareApiError(response.status, json);
+    }
+
+    return json as T;
+  } finally {
+    if (timeout !== null) clearTimeout(timeout);
   }
-
-  return json as T;
 }
